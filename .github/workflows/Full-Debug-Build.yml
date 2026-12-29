@@ -1,0 +1,94 @@
+name: Full Debug Build
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to build
+        required: true
+        default: beta-branch
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+  HARBOR_CAPSTAN_OPTIONAL: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  debug-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: pnpm/action-setup@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            harbor-core
+            src-tauri
+
+      - name: Android SDK and NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;27.1.12297006"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Placeholders for resources not needed on phone
+        run: |
+          for d in capstan pokemon-engine; do
+            mkdir -p "src-tauri/resources/$d"
+            echo placeholder > "src-tauri/resources/$d/placeholder.txt"
+          done
+
+      - name: Install debug beside the original app
+        env:
+          HARBOR_PHONE: "1"
+          HARBOR_TV: "0"
+          # Without these, Tauri writes "node tauri" into the Gradle build task.
+          npm_execpath: pnpm
+          npm_config_user_agent: pnpm/11.9.0
+        run: |
+          node -e 'import("./scripts/android-phone-project.mjs").then(m => m.preparePhone(process.env))'
+          APP=src-tauri/gen/android/app
+          grep -rq pnpm src-tauri/gen/android/buildSrc
+          sed -i -E 's/^([[:space:]]*)getByName\("debug"\) \{/&\n\1    applicationIdSuffix = ".debug"/' "$APP/build.gradle.kts"
+          grep -q 'applicationIdSuffix = ".debug"' "$APP/build.gradle.kts"
+          mkdir -p "$APP/src/debug/res/values"
+          echo '<resources><string name="app_name">Harbor Debug</string><string name="main_activity_title">Harbor Debug</string></resources>' > "$APP/src/debug/res/values/debug_name.xml"
+
+      - name: Build debug APK
+        run: pnpm android:phone:build --debug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
